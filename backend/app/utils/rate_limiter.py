@@ -20,6 +20,9 @@ class RateLimiter:
             if self.tokens < 1:
                 wait_time = (1 - self.tokens) / self.refill_rate
                 await asyncio.sleep(wait_time)
+                # The sleep consumed the refill that produced this token; reset the
+                # refill clock so the next caller cannot count the same time again.
                 self.tokens = 0
+                self.last_refill = time.monotonic()
             else:
                 self.tokens -= 1

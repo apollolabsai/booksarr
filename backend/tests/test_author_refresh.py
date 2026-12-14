@@ -652,3 +652,42 @@ async def test_get_author_includes_local_files_not_matched_to_shown_books(
     assert unmatched_by_path[
         "N. K. Jemisin/How Long 'til Black Future Month?/How Long 'til Black Future Month?.epub"
     ].linked_book_title is None
+
+
+def test_display_book_series_links_keeps_unpositioned_umbrella_series():
+    mistborn = Series(id=1, name="Mistborn", hardcover_id=1)
+    stormlight = Series(id=2, name="The Stormlight Archive", hardcover_id=2)
+    cosmere = Series(id=3, name="Cosmere", hardcover_id=3)
+    final_empire = Book(id=1, title="The Final Empire")
+    final_empire.book_series = [
+        BookSeries(book_id=1, series_id=1, series=mistborn, position=1),
+        BookSeries(book_id=1, series_id=3, series=cosmere, position=None),
+    ]
+    way_of_kings = Book(id=2, title="The Way of Kings")
+    way_of_kings.book_series = [
+        BookSeries(book_id=2, series_id=2, series=stormlight, position=1),
+        BookSeries(book_id=2, series_id=3, series=cosmere, position=None),
+    ]
+    members = authors_router._series_members([final_empire, way_of_kings])
+
+    links = authors_router._display_book_series_links(final_empire, members)
+
+    assert [link.series.name for link in links] == ["Mistborn", "Cosmere"]
+
+
+def test_display_book_series_links_hides_translated_series_covering_same_books():
+    canonical = Series(id=1, name="The Famous Five", hardcover_id=11185)
+    translated = Series(id=2, name="An Cúigear Cróga", hardcover_id=128723)
+    books = []
+    for book_id in (1, 2):
+        book = Book(id=book_id, title=f"Book {book_id}")
+        book.book_series = [
+            BookSeries(book_id=book_id, series_id=1, series=canonical, position=book_id),
+            BookSeries(book_id=book_id, series_id=2, series=translated, position=None),
+        ]
+        books.append(book)
+    members = authors_router._series_members(books)
+
+    links = authors_router._display_book_series_links(books[0], members)
+
+    assert [link.series.name for link in links] == ["The Famous Five"]

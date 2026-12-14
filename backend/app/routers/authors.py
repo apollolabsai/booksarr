@@ -49,6 +49,7 @@ from backend.app.services.library_sync import (
 from backend.app.utils.author_name import author_sort_key, normalize_author_key
 from backend.app.utils.hardcover_metadata import get_book_category_name, get_literary_type_name
 from backend.app.utils.isbn import normalized_valid_isbn
+from backend.app.utils.sql_search import ilike_contains
 from backend.app.utils.api_usage import begin_api_usage_batch, clear_api_usage_batch, flush_api_usage_batch
 
 router = APIRouter(prefix="/api/authors", tags=["authors"])
@@ -590,20 +591,47 @@ async def _upsert_author_directory(db: AsyncSession, author: Author, dir_name: s
     author_dir.author_id = author.id
 
 
-def _display_book_series_links(book: Book) -> list[BookSeries]:
+def _series_members(books: list[Book]) -> dict[int, set[int]]:
+    members: dict[int, set[int]] = {}
+    for book in books:
+        for link in book.book_series:
+            members.setdefault(link.series_id, set()).add(book.id)
+    return members
+
+
+def _display_book_series_links(
+    book: Book,
+    series_members: dict[int, set[int]] | None = None,
+) -> list[BookSeries]:
     """Hide duplicate alternate series links when a positioned series is present.
 
     Hardcover can attach the same work to an English canonical series and to
     translated/alternate series with no position. Showing all of them creates
     duplicate author-detail groups while the book row still points at the
     positioned canonical series.
+
+    An unpositioned series is only treated as an alternate when every book in it
+    (as seen in `series_members`) also belongs to one of this book's positioned
+    series. Umbrella series such as a shared universe span several positioned
+    series or standalones, so they are kept.
     """
     links = list(book.book_series)
-    if any(link.position is not None for link in links):
-        positioned_links = [link for link in links if link.position is not None]
-        if positioned_links:
-            return positioned_links
-    return links
+    positioned_links = [link for link in links if link.position is not None]
+    if not positioned_links:
+        return links
+
+    if series_members is None:
+        series_members = _series_members([book])
+
+    positioned_members: set[int] = set()
+    for link in positioned_links:
+        positioned_members |= series_members.get(link.series_id, {book.id})
+
+    return [
+        link for link in links
+        if link.position is not None
+        or not series_members.get(link.series_id, {book.id}) <= positioned_members
+    ]
 
 
 @router.post("/{author_id}/refresh")
@@ -915,7 +943,7 @@ async def list_authors(
         .having(visible_count > 0)
     )
     if search:
-        query = query.where(Author.name.ilike(f"%{search}%"))
+        query = query.where(ilike_contains(Author.name, search))
     result = await db.execute(query)
     summaries = [
         AuthorSummary(
@@ -1001,9 +1029,10 @@ async def get_author(author_id: int, db: AsyncSession = Depends(get_db)):
     # Build series map
     series_map: dict[int, dict] = {}
     books_out = []
+    series_members = _series_members(books)
     for book in books:
         series_info = []
-        for bs in _display_book_series_links(book):
+        for bs in _display_book_series_links(book, series_members):
             s = bs.series
             series_info.append(SeriesPositionInfo(
                 series_id=s.id,

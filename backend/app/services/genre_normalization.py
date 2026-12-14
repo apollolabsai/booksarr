@@ -250,51 +250,78 @@ def normalize_genres(raw_genres: Iterable[object]) -> list[str]:
     genres: list[str] = []
     seen: set[str] = set()
     for raw_genre in raw_genres:
-        genre = normalize_genre(raw_genre)
-        if genre is None:
-            continue
-        key = genre.casefold()
-        if key in seen:
-            continue
-        seen.add(key)
-        genres.append(genre)
+        for genre in normalize_genre_all(raw_genre):
+            key = genre.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            genres.append(genre)
     return genres
 
 
 def normalize_genre(raw_genre: object) -> str | None:
+    """Return the first canonical genre for a raw tag, or None."""
+    genres = normalize_genre_all(raw_genre)
+    return genres[0] if genres else None
+
+
+def normalize_genre_all(raw_genre: object) -> list[str]:
+    """Return every canonical genre named by a raw tag, in taxonomy order.
+
+    Combined tags such as "Science Fiction & Fantasy" or "Paranormal Romance"
+    yield each genre they mention. Text matched by an earlier (more specific)
+    rule is removed before later rules run, so "Historical Fiction" does not
+    also count as "History" and "True Crime" does not also count as "Crime".
+    """
     if not isinstance(raw_genre, str):
-        return None
+        return []
 
     genre = unicodedata.normalize("NFKC", raw_genre).strip()
     genre = re.sub(r"\s+", " ", genre)
     if not genre:
-        return None
+        return []
 
     if "(fictitious character)" in genre.casefold():
-        return None
+        return []
     if _BISAC_CODE_RE.fullmatch(genre):
-        return None
+        return []
     if "/" in genre or ":" in genre:
-        return None
+        return []
     if _contains_non_latin_letters(genre):
-        return None
+        return []
 
     key = _match_key(genre)
     if key in _NON_GENRE_EXACT or key in _FORMAT_EXACT:
-        return None
+        return []
 
+    matches: list[str] = []
+    remaining = f" {key} "
     for canonical, patterns in _CANONICAL_RULES:
-        if any(re.search(pattern, key) for pattern in patterns):
-            return canonical
-
-    return None
+        if any(re.search(pattern, remaining) for pattern in patterns):
+            matches.append(canonical)
+            for pattern in patterns:
+                remaining = re.sub(pattern, " ", remaining)
+    return matches
 
 
 def _match_key(value: str) -> str:
     value = value.replace("&", " and ")
     value = value.replace("’", "'")
+    # Fold accents so "Ficción" and "Ficcion" produce the same key.
+    value = "".join(
+        char for char in unicodedata.normalize("NFKD", value)
+        if not unicodedata.combining(char)
+    )
     return re.sub(r"[^a-z0-9]+", " ", value.casefold()).strip()
 
 
 def _contains_non_latin_letters(value: str) -> bool:
-    return any(ord(char) > 127 and unicodedata.category(char).startswith("L") for char in value)
+    """True when the text uses letters outside the Latin script (e.g. CJK, Cyrillic)."""
+    for char in value:
+        if not unicodedata.category(char).startswith("L"):
+            continue
+        if ord(char) < 128:
+            continue
+        if "LATIN" not in unicodedata.name(char, ""):
+            return True
+    return False

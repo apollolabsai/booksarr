@@ -249,6 +249,9 @@ export default function BooksPage() {
   const { data: books, isLoading } = useBooks(sort, undefined, search);
   const isMobile = useIsMobile();
   const showBulkIrcControls = !isMobile && view === "table";
+  // Remembers the display label for every genre seen, so a selected genre can
+  // stay in the menu after a search removes all books that have it.
+  const knownGenreLabelsRef = useRef<Map<string, string>>(new Map());
   const genreOptions = useMemo<GenreOption[]>(() => {
     const labelsByGenre = new Map<string, Map<string, number>>();
     for (const book of books ?? []) {
@@ -261,13 +264,19 @@ export default function BooksPage() {
       }
     }
 
-    return Array.from(labelsByGenre, ([value, labels]) => {
+    const options = Array.from(labelsByGenre, ([value, labels]) => {
       const label = Array.from(labels.entries()).sort((a, b) => (
         b[1] - a[1] || a[0].localeCompare(b[0])
       ))[0][0];
+      knownGenreLabelsRef.current.set(value, label);
       return { value, label };
-    }).sort((a, b) => a.label.localeCompare(b.label));
-  }, [books]);
+    });
+    for (const value of selectedGenres) {
+      if (labelsByGenre.has(value)) continue;
+      options.push({ value, label: knownGenreLabelsRef.current.get(value) ?? value });
+    }
+    return options.sort((a, b) => a.label.localeCompare(b.label));
+  }, [books, selectedGenres]);
   const filteredBooks = useMemo(() => {
     if (!books) return [];
     return books.filter((book) => {

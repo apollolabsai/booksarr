@@ -87,12 +87,15 @@ async def backfill_missing_genres(
                     if hardcover_book is None:
                         hardcover_book = await client.get_book(local_hardcover_id)
                     if hardcover_book is None:
-                        failures += 1
+                        # Hardcover answered but has no such book (deleted or merged).
+                        # Record "no genres" so the backfill can finish instead of
+                        # retrying this book on every startup.
                         logger.warning(
-                            "Genre backfill could not find Hardcover book %s for local book %s",
+                            "Genre backfill could not find Hardcover book %s for local book %s; recording no genres",
                             local_hardcover_id,
                             local_book_id,
                         )
+                        genre_updates.append((local_book_id, json.dumps([])))
                         continue
                     genre_updates.append((
                         local_book_id,
@@ -128,12 +131,18 @@ async def backfill_missing_genres(
             try:
                 hardcover_book = await client.get_book(local_hardcover_id)
                 if hardcover_book is None:
-                    failures += 1
-                    continue
+                    logger.warning(
+                        "Genre backfill could not find Hardcover book %s for local book %s; recording no genres",
+                        local_hardcover_id,
+                        local_book_id,
+                    )
+                    genres_json = json.dumps([])
+                else:
+                    genres_json = json.dumps(normalize_genres(hardcover_book.genres))
                 await db.execute(
                     update(Book)
                     .where(Book.id == local_book_id)
-                    .values(genres=json.dumps(normalize_genres(hardcover_book.genres)))
+                    .values(genres=genres_json)
                 )
                 await db.commit()
                 updated += 1

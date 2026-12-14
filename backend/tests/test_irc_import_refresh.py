@@ -679,3 +679,136 @@ async def test_trigger_library_scan_after_irc_import_waits_for_active_scan(monke
 
     assert calls == [(moved_path, 238)]
     assert not irc_worker._pending_import_refresh_tasks
+
+
+def test_title_from_file_name_drops_author_part_in_either_order():
+    hints = ("N. K. Jemisin",)
+    assert library_sync._title_from_file_name("The Fifth Season - N. K. Jemisin.epub", hints) == "The Fifth Season"
+    assert library_sync._title_from_file_name("N. K. Jemisin - The Fifth Season.epub", hints) == "The Fifth Season"
+    assert library_sync._title_from_file_name("Jemisin, N. K. - The Fifth Season.epub", hints) == "The Fifth Season"
+    assert library_sync._title_from_file_name("The Hard Way - Child, Lee.epub", ("Lee Child",)) == "The Hard Way"
+    # Without hints the existing "Author - Title" convention still applies.
+    assert library_sync._title_from_file_name("Someone - The Title.epub") == "The Title"
+
+
+@pytest.mark.asyncio
+async def test_repair_keeps_metadata_confirmed_match_when_folder_uses_regional_title(
+    db_session,
+    monkeypatch,
+    tmp_path,
+):
+    author = Author(name="J. K. Rowling")
+    db_session.add(author)
+    await db_session.flush()
+    philosophers_stone = Book(
+        title="Harry Potter and the Philosopher's Stone",
+        author_id=author.id,
+        hardcover_id=1,
+        is_owned=True,
+    )
+    db_session.add(philosophers_stone)
+    await db_session.flush()
+
+    relative_path = "J. K. Rowling/Harry Potter and the Sorcerer's Stone/Sorcerers Stone.epub"
+    book_path = tmp_path / relative_path
+    book_path.parent.mkdir(parents=True, exist_ok=True)
+    book_path.write_text("placeholder", encoding="utf-8")
+    db_session.add(
+        BookFile(
+            file_path=relative_path,
+            file_name=book_path.name,
+            book_id=philosophers_stone.id,
+            file_format="epub",
+            opf_title="Harry Potter and the Philosopher's Stone",
+            opf_author="J. K. Rowling",
+        )
+    )
+    await db_session.commit()
+
+    monkeypatch.setattr(library_sync, "BOOKS_DIR", tmp_path)
+    monkeypatch.setattr(
+        library_sync,
+        "extract_best_metadata",
+        lambda *_args, **_kwargs: StubMetadata(
+            title="Harry Potter and the Philosopher's Stone",
+            author="J. K. Rowling",
+        ),
+    )
+
+    assert await library_sync._count_local_match_candidates(db_session) == 0
+    matched_count, repaired_count, books_added = await library_sync._repair_local_file_links(db_session)
+
+    refreshed_file = await db_session.get(BookFile, 1)
+    books = (await db_session.execute(select(Book))).scalars().all()
+    assert (matched_count, repaired_count, books_added) == (0, 0, 0)
+    assert refreshed_file.book_id == philosophers_stone.id
+    assert len(books) == 1
+
+
+@pytest.mark.asyncio
+async def test_count_local_match_candidates_includes_path_title_pointing_to_other_book(db_session):
+    author = Author(name="Matt Dinniman")
+    db_session.add(author)
+    await db_session.flush()
+    dungeon_crawler_carl = Book(title="Dungeon Crawler Carl", author_id=author.id, hardcover_id=390, is_owned=True)
+    carls_doomsday = Book(title="Carl's Doomsday Scenario", author_id=author.id, hardcover_id=391)
+    db_session.add_all([dungeon_crawler_carl, carls_doomsday])
+    await db_session.flush()
+    db_session.add(
+        BookFile(
+            file_path="Matt Dinniman/Carls Doomsday Scenario/Carls Doomsday Scenario.epub",
+            file_name="Carls Doomsday Scenario.epub",
+            book_id=dungeon_crawler_carl.id,
+            file_format="epub",
+            opf_title="Dungeon Crawler Carl",
+            opf_author="Matt Dinniman",
+        )
+    )
+    await db_session.commit()
+
+    assert await library_sync._count_local_match_candidates(db_session) == 1
+
+
+@pytest.mark.asyncio
+async def test_repair_unowns_previous_hardcover_book_when_file_becomes_local_book(
+    db_session,
+    monkeypatch,
+    tmp_path,
+):
+    author = Author(name="Some Author")
+    db_session.add(author)
+    await db_session.flush()
+    wrong_book = Book(title="Wrong Book", author_id=author.id, hardcover_id=10, is_owned=True)
+    db_session.add(wrong_book)
+    await db_session.flush()
+
+    relative_path = "Some Author/Unlisted Novel/Unlisted Novel.epub"
+    book_path = tmp_path / relative_path
+    book_path.parent.mkdir(parents=True, exist_ok=True)
+    book_path.write_text("placeholder", encoding="utf-8")
+    db_session.add(
+        BookFile(
+            file_path=relative_path,
+            file_name=book_path.name,
+            book_id=wrong_book.id,
+            file_format="epub",
+            opf_title="Unlisted Novel",
+            opf_author="Some Author",
+        )
+    )
+    await db_session.commit()
+
+    monkeypatch.setattr(library_sync, "BOOKS_DIR", tmp_path)
+    monkeypatch.setattr(
+        library_sync,
+        "extract_best_metadata",
+        lambda *_args, **_kwargs: StubMetadata(title="Unlisted Novel", author="Some Author"),
+    )
+
+    matched_count, repaired_count, books_added = await library_sync._repair_local_file_links(db_session)
+
+    refreshed_file = await db_session.get(BookFile, 1)
+    refreshed_wrong_book = await db_session.get(Book, wrong_book.id)
+    assert (matched_count, repaired_count, books_added) == (0, 1, 1)
+    assert refreshed_file.book_id != wrong_book.id
+    assert refreshed_wrong_book.is_owned is False

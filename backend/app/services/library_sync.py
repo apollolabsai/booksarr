@@ -772,22 +772,132 @@ def _linked_book_matches_local_metadata(
     return False
 
 
+@dataclass
+class _LocalMatchContext:
+    visibility_settings: dict[str, bool]
+    books_by_id: dict[int, Book]
+    sibling_book_ids_by_folder: dict[str, set[int]]
+    preferred_sibling_book_id_by_folder: dict[str, int]
+    titles_by_author_id: dict[int, list[tuple[int, str]]]
+
+    def refresh_folder_preference(self, folder_key: str) -> None:
+        self.preferred_sibling_book_id_by_folder[folder_key] = sorted(
+            [
+                self.books_by_id[book_id]
+                for book_id in self.sibling_book_ids_by_folder[folder_key]
+                if book_id in self.books_by_id
+            ],
+            key=lambda candidate: _shared_folder_book_sort_key(candidate, self.visibility_settings),
+        )[0].id
+
+
+async def _build_local_match_context(
+    db: AsyncSession,
+    all_book_files: list[BookFile],
+) -> _LocalMatchContext:
+    visibility_settings = await get_book_visibility_settings(db)
+    books_by_id = {
+        bf.book.id: bf.book
+        for bf in all_book_files
+        if bf.book is not None
+    }
+    sibling_book_ids_by_folder: dict[str, set[int]] = {}
+    for bf in all_book_files:
+        folder_key = _shared_book_folder_key(bf)
+        if folder_key is None or bf.book is None:
+            continue
+        sibling_book_ids_by_folder.setdefault(folder_key, set()).add(bf.book.id)
+
+    titles_result = await db.execute(select(Book.id, Book.author_id, Book.title))
+    titles_by_author_id: dict[int, list[tuple[int, str]]] = {}
+    for book_id, author_id, title in titles_result.all():
+        if author_id is None or not title:
+            continue
+        titles_by_author_id.setdefault(author_id, []).append((book_id, title))
+
+    context = _LocalMatchContext(
+        visibility_settings=visibility_settings,
+        books_by_id=books_by_id,
+        sibling_book_ids_by_folder=sibling_book_ids_by_folder,
+        preferred_sibling_book_id_by_folder={},
+        titles_by_author_id=titles_by_author_id,
+    )
+    for folder_key, book_ids in sibling_book_ids_by_folder.items():
+        if book_ids:
+            context.refresh_folder_preference(folder_key)
+    return context
+
+
+def _path_title_points_to_other_book(bf: BookFile, context: _LocalMatchContext) -> bool:
+    """True when the file's path title disagrees with its linked book and names
+    another book by the same author.
+
+    A path that merely differs from the linked title (regional titles, a file
+    named after the author, an odd folder name) is not enough to re-link a file.
+    """
+    book = bf.book
+    if book is None:
+        return False
+    path_titles = _local_path_title_candidates(bf)
+    if _book_matches_path_title(book, path_titles):
+        return False
+    return any(
+        other_id != book.id and any(titles_match(path_title, title) for path_title in path_titles)
+        for other_id, title in context.titles_by_author_id.get(book.author_id, [])
+    )
+
+
+def _is_local_match_candidate(
+    bf: BookFile,
+    context: _LocalMatchContext,
+    expected_book_ids: dict[str, int] | None = None,
+) -> bool:
+    if bf.book_id is None:
+        return True
+    if bf.book and bf.book.hardcover_id is None:
+        return True
+    if bf.book and not _linked_book_matches_local_metadata(bf.book, bf.opf_title, bf.opf_isbn):
+        return True
+    if _path_title_points_to_other_book(bf, context):
+        return True
+    expected_book_id = expected_book_ids.get(bf.file_path) if expected_book_ids else None
+    if expected_book_id is not None and bf.book_id != expected_book_id:
+        return True
+    folder_key = _shared_book_folder_key(bf)
+    if folder_key is not None:
+        preferred_book_id = context.preferred_sibling_book_id_by_folder.get(folder_key)
+        if preferred_book_id is not None and bf.book_id != preferred_book_id:
+            return True
+    return False
+
+
 async def _count_local_match_candidates(db: AsyncSession) -> int:
     result = await db.execute(
         select(BookFile).options(selectinload(BookFile.book))
     )
-    count = 0
-    for book_file in result.scalars().all():
-        if book_file.book_id is None or (book_file.book and book_file.book.hardcover_id is None):
-            count += 1
-            continue
-        if book_file.book and not _linked_book_matches_local_metadata(
-            book_file.book,
-            book_file.opf_title,
-            book_file.opf_isbn,
-        ):
-            count += 1
-    return count
+    all_book_files = list(result.scalars().all())
+    context = await _build_local_match_context(db, all_book_files)
+    return sum(1 for bf in all_book_files if _is_local_match_candidate(bf, context))
+
+
+async def _release_previous_book(db: AsyncSession, previous_book_id: int, moved_file: BookFile) -> None:
+    """After a file leaves a book, unown it (Hardcover) or delete it (local) if it has no files left."""
+    previous_result = await db.execute(select(Book).where(Book.id == previous_book_id))
+    previous_book = previous_result.scalar_one_or_none()
+    if previous_book is None:
+        return
+    remaining = await db.execute(
+        select(func.count(BookFile.id)).where(
+            BookFile.book_id == previous_book_id,
+            BookFile.id != moved_file.id,
+        )
+    )
+    if (remaining.scalar() or 0) > 0:
+        return
+    if previous_book.hardcover_id:
+        previous_book.is_owned = False
+    else:
+        await db.delete(previous_book)
 
 
 async def _count_authors_needing_images(db: AsyncSession) -> int:
@@ -818,17 +928,40 @@ def _shared_folder_book_sort_key(book: Book, visibility_settings: dict[str, bool
     )
 
 
-def _title_from_file_name(file_name: str) -> str:
+def _title_from_file_name(file_name: str, author_hints: tuple[str, ...] = ()) -> str:
+    """Best-guess title from a file name like "Author - Title" or "Title - Author".
+
+    Parts that match a known author name (the author folder or OPF creator) are
+    dropped first, so either ordering yields the title instead of the author.
+    """
     stem = Path(file_name).stem
     parts = [part.strip() for part in stem.split(" - ") if part.strip()]
+    author_keys = {
+        normalize_author_key(primary_author_name(hint))
+        for hint in author_hints
+        if hint and hint.strip()
+    }
+    author_keys.discard("")
+    if author_keys and len(parts) >= 2:
+        non_author_parts = [
+            part for part in parts
+            if normalize_author_key(primary_author_name(part)) not in author_keys
+        ]
+        if non_author_parts:
+            parts = non_author_parts
     if len(parts) >= 2:
         stem = parts[-1]
+    elif parts:
+        stem = parts[0]
     return _clean_title_text(stem)
 
 
 def _local_path_title_candidates(book_file: BookFile) -> list[str]:
     path_parts = [part for part in book_file.file_path.split("/") if part]
     candidates: list[str] = []
+    # Only the author folder is trusted as a hint: OPF creators are sometimes
+    # corrupt (set to the book title), which would strip the real title.
+    author_hints = (path_parts[0],) if len(path_parts) >= 2 else ()
 
     if len(path_parts) >= 3:
         candidates.append(_clean_title_text(path_parts[1]))
@@ -837,10 +970,10 @@ def _local_path_title_candidates(book_file: BookFile) -> list[str]:
         if (book_file.file_format or "").lower() == "audiobook" and not Path(second_part).suffix:
             candidates.append(_clean_title_text(second_part))
         else:
-            candidates.append(_title_from_file_name(second_part))
+            candidates.append(_title_from_file_name(second_part, author_hints))
 
     if book_file.file_name:
-        candidates.append(_title_from_file_name(book_file.file_name))
+        candidates.append(_title_from_file_name(book_file.file_name, author_hints))
 
     unique: list[str] = []
     for candidate in candidates:
@@ -903,46 +1036,15 @@ async def _repair_local_file_links(
     result = await db.execute(
         select(BookFile).options(selectinload(BookFile.book))
     )
-    all_book_files = result.scalars().all()
-    visibility_settings = await get_book_visibility_settings(db)
-    books_by_id = {
-        bf.book.id: bf.book
-        for bf in all_book_files
-        if bf.book is not None
-    }
-    sibling_book_ids_by_folder: dict[str, set[int]] = {}
-    for bf in all_book_files:
-        folder_key = _shared_book_folder_key(bf)
-        if folder_key is None or bf.book is None:
-            continue
-        sibling_book_ids_by_folder.setdefault(folder_key, set()).add(bf.book.id)
-    preferred_sibling_book_id_by_folder = {
-        folder_key: sorted(
-            [books_by_id[book_id] for book_id in book_ids if book_id in books_by_id],
-            key=lambda candidate: _shared_folder_book_sort_key(candidate, visibility_settings),
-        )[0].id
-        for folder_key, book_ids in sibling_book_ids_by_folder.items()
-        if book_ids
-    }
+    all_book_files = list(result.scalars().all())
+    context = await _build_local_match_context(db, all_book_files)
+    books_by_id = context.books_by_id
+    sibling_book_ids_by_folder = context.sibling_book_ids_by_folder
+    visibility_settings = context.visibility_settings
 
     candidate_files = [
         bf for bf in all_book_files
-        if (
-            bf.book_id is None
-            or (bf.book and bf.book.hardcover_id is None)
-            or (bf.book and not _linked_book_matches_local_metadata(bf.book, bf.opf_title, bf.opf_isbn))
-            or (bf.book and not _book_matches_path_title(bf.book, _local_path_title_candidates(bf)))
-            or (
-                expected_book_ids is not None
-                and expected_book_ids.get(bf.file_path) is not None
-                and bf.book_id != expected_book_ids.get(bf.file_path)
-            )
-            or (
-                _shared_book_folder_key(bf) is not None
-                and preferred_sibling_book_id_by_folder.get(_shared_book_folder_key(bf)) is not None
-                and bf.book_id != preferred_sibling_book_id_by_folder.get(_shared_book_folder_key(bf))
-            )
-        )
+        if _is_local_match_candidate(bf, context, expected_book_ids)
     ]
     if file_paths is not None:
         candidate_files = [bf for bf in candidate_files if bf.file_path in file_paths]
@@ -1168,6 +1270,25 @@ async def _repair_local_file_links(
                 if matched_book:
                     break
 
+        if (
+            not matched_book
+            and current_book is not None
+            and current_book.hardcover_id
+            and (bf.opf_title or bf.opf_isbn)
+            and _linked_book_matches_local_metadata(current_book, bf.opf_title, bf.opf_isbn)
+        ):
+            # Nothing better was found and the file's own metadata still confirms
+            # its current Hardcover book; keep the link rather than splitting the
+            # file off into a duplicate local-only book.
+            matched_book = current_book
+            logger.info(
+                "Keeping existing metadata-confirmed match: file=%s matched_book_id=%s title=%r path_titles=%r",
+                bf.file_path,
+                matched_book.id,
+                matched_book.title,
+                path_title_candidates,
+            )
+
         if matched_book:
             previous_book_id = bf.book_id
             bf.book = matched_book
@@ -1175,10 +1296,7 @@ async def _repair_local_file_links(
             books_by_id[matched_book.id] = matched_book
             if folder_key:
                 sibling_book_ids_by_folder.setdefault(folder_key, set()).add(matched_book.id)
-                preferred_sibling_book_id_by_folder[folder_key] = sorted(
-                    [books_by_id[book_id] for book_id in sibling_book_ids_by_folder[folder_key] if book_id in books_by_id],
-                    key=lambda candidate: _shared_folder_book_sort_key(candidate, visibility_settings),
-                )[0].id
+                context.refresh_folder_preference(folder_key)
             if bf.opf_isbn and (
                 not matched_book.isbn
                 or (previous_book_id and previous_book_id != matched_book.id)
@@ -1192,22 +1310,7 @@ async def _repair_local_file_links(
             matched_count += 1
             if previous_book_id and previous_book_id != matched_book.id:
                 repaired_count += 1
-                previous_result = await db.execute(
-                    select(Book).where(Book.id == previous_book_id)
-                )
-                previous_book = previous_result.scalar_one_or_none()
-                if previous_book:
-                    remaining = await db.execute(
-                        select(func.count(BookFile.id)).where(
-                            BookFile.book_id == previous_book_id,
-                            BookFile.id != bf.id,
-                        )
-                    )
-                    if (remaining.scalar() or 0) == 0:
-                        if previous_book.hardcover_id:
-                            previous_book.is_owned = False
-                        else:
-                            await db.delete(previous_book)
+                await _release_previous_book(db, previous_book_id, bf)
         else:
             local_title = _best_local_title(bf)
             if current_book and not current_book.hardcover_id and author:
@@ -1218,6 +1321,7 @@ async def _repair_local_file_links(
                 current_book.description = bf.opf_description or current_book.description
                 current_book.is_owned = True
             elif author:
+                previous_book_id = bf.book_id
                 local_book = Book(
                     title=local_title or bf.file_name,
                     author_id=author.id,
@@ -1232,11 +1336,11 @@ async def _repair_local_file_links(
                 books_by_id[local_book.id] = local_book
                 if folder_key:
                     sibling_book_ids_by_folder.setdefault(folder_key, set()).add(local_book.id)
-                    preferred_sibling_book_id_by_folder[folder_key] = sorted(
-                        [books_by_id[book_id] for book_id in sibling_book_ids_by_folder[folder_key] if book_id in books_by_id],
-                        key=lambda candidate: _shared_folder_book_sort_key(candidate, visibility_settings),
-                    )[0].id
+                    context.refresh_folder_preference(folder_key)
                 books_added += 1
+                if previous_book_id and previous_book_id != local_book.id:
+                    repaired_count += 1
+                    await _release_previous_book(db, previous_book_id, bf)
 
         await commit_and_report_repair_progress(idx)
 

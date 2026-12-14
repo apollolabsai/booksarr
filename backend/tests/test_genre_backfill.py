@@ -134,3 +134,26 @@ async def test_genre_backfill_retries_after_transient_failure(db_session):
     assert updated == 0
     assert book.genres is None
     assert await db_session.get(Setting, GENRE_BACKFILL_SETTING_KEY) is None
+
+
+@pytest.mark.asyncio
+async def test_genre_backfill_completes_when_hardcover_book_no_longer_exists(db_session):
+    FakeHardcoverClient.instances.clear()
+    author = Author(name="Example Author", hardcover_id=500)
+    db_session.add_all([
+        Setting(key="hardcover_api_key", value="test-key"),
+        author,
+    ])
+    await db_session.flush()
+    removed = Book(title="Removed", author_id=author.id, hardcover_id=999)
+    db_session.add(removed)
+    await db_session.commit()
+
+    await backfill_missing_genres(db_session, client_factory=FakeHardcoverClient)
+    await db_session.refresh(removed)
+
+    marker = await db_session.get(Setting, GENRE_BACKFILL_SETTING_KEY)
+    assert json.loads(removed.genres) == []
+    assert FakeHardcoverClient.instances[0].book_calls == [999]
+    assert marker is not None
+    assert marker.value == GENRE_BACKFILL_COMPLETE

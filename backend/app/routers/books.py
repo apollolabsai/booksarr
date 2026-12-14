@@ -61,6 +61,7 @@ from backend.app.services.library_sync import (
     set_book_cover_selection,
 )
 from backend.app.services.genre_normalization import normalize_genres
+from backend.app.utils.sql_search import ilike_contains
 from backend.app.services.image_cache import get_cached_cover_aspect_ratio
 from backend.app.utils.opf_parser import OPFMetadata, write_epub_opf_metadata
 
@@ -307,9 +308,9 @@ async def list_books(
     if search:
         query = query.where(
             or_(
-                Book.title.ilike(f"%{search}%"),
-                Book.manual_title.ilike(f"%{search}%"),
-                Book.manual_author_name.ilike(f"%{search}%"),
+                ilike_contains(Book.title, search),
+                ilike_contains(Book.manual_title, search),
+                ilike_contains(Book.manual_author_name, search),
             )
         )
     if owned is not None:
@@ -362,10 +363,10 @@ async def list_book_match_candidates(
     if normalized_search:
         query = query.where(
             or_(
-                Book.title.ilike(f"%{normalized_search}%"),
-                Book.manual_title.ilike(f"%{normalized_search}%"),
-                Author.name.ilike(f"%{normalized_search}%"),
-                Book.manual_author_name.ilike(f"%{normalized_search}%"),
+                ilike_contains(Book.title, normalized_search),
+                ilike_contains(Book.manual_title, normalized_search),
+                ilike_contains(Author.name, normalized_search),
+                ilike_contains(Book.manual_author_name, normalized_search),
             )
         )
     if author_id is not None:
@@ -418,10 +419,10 @@ async def list_hidden_books(
             query.join(Author)
             .where(
                 or_(
-                    Book.title.ilike(f"%{search}%"),
-                    Book.manual_title.ilike(f"%{search}%"),
-                    Book.manual_author_name.ilike(f"%{search}%"),
-                    Author.name.ilike(f"%{search}%"),
+                    ilike_contains(Book.title, search),
+                    ilike_contains(Book.manual_title, search),
+                    ilike_contains(Book.manual_author_name, search),
+                    ilike_contains(Author.name, search),
                 )
             )
         )
