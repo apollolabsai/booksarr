@@ -25,6 +25,9 @@ class BookFile(Base):
     opf_date: Mapped[str | None] = mapped_column(String, nullable=True)
     opf_language: Mapped[str | None] = mapped_column(String, nullable=True)
     local_cover_path: Mapped[str | None] = mapped_column(String, nullable=True)
+    # Book the user linked this file to by hand. While it equals book_id, library
+    # scans leave the link alone.
+    manual_book_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     last_scanned_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 

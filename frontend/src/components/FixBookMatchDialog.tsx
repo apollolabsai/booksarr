@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { BookMatchCandidate, LocalBookFile } from "../types";
 import { getBookCoverPresentation, getImageUrl } from "../types";
 import { useBookMatchCandidates, useFixBookMatch } from "../api/books";
@@ -45,6 +45,11 @@ export default function FixBookMatchDialog({
     enabled: open && sourceBookId != null,
   });
 
+  // Latest props for initialisation, read through a ref so that a background
+  // refetch (new localFiles array, same book) doesn't wipe the user's selections.
+  const initialValuesRef = useRef({ sourceTitle, localFiles });
+  initialValuesRef.current = { sourceTitle, localFiles };
+
   useEffect(() => {
     if (!open) {
       setQuery("");
@@ -56,13 +61,13 @@ export default function FixBookMatchDialog({
       return;
     }
 
-    const nextQuery = sourceTitle;
-    setQuery(nextQuery);
-    setSubmittedQuery(nextQuery);
-    setSelectedFileIds(localFiles.length === 1 ? new Set([localFiles[0].id]) : new Set());
+    const { sourceTitle: initialTitle, localFiles: initialFiles } = initialValuesRef.current;
+    setQuery(initialTitle);
+    setSubmittedQuery(initialTitle);
+    setSelectedFileIds(initialFiles.length === 1 ? new Set([initialFiles[0].id]) : new Set());
     setSelectedTarget(null);
     setActionError(null);
-  }, [localFiles, open, resetFixMatch, sourceTitle]);
+  }, [open, resetFixMatch, sourceBookId]);
 
   const selectedFiles = useMemo(
     () => localFiles.filter((file) => selectedFileIds.has(file.id)),

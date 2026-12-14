@@ -24,6 +24,7 @@ from backend.app.services.scanner import (
 )
 from backend.app.services.hardcover import HCAuthor, HardcoverClient, HardcoverLookupError
 from backend.app.services.matcher import titles_match
+from backend.app.services.book_cleanup import delete_book_moving_references
 from backend.app.services.image_cache import (
     cache_author_image,
     cache_best_local_cover,
@@ -852,6 +853,12 @@ def _is_local_match_candidate(
     context: _LocalMatchContext,
     expected_book_ids: dict[str, int] | None = None,
 ) -> bool:
+    expected_book_id = expected_book_ids.get(bf.file_path) if expected_book_ids else None
+    if expected_book_id is not None and bf.book_id != expected_book_id:
+        return True
+    if bf.book_id is not None and bf.manual_book_id == bf.book_id:
+        # The user picked this match by hand (Fix Match); scans must not undo it.
+        return False
     if bf.book_id is None:
         return True
     if bf.book and bf.book.hardcover_id is None:
@@ -859,9 +866,6 @@ def _is_local_match_candidate(
     if bf.book and not _linked_book_matches_local_metadata(bf.book, bf.opf_title, bf.opf_isbn):
         return True
     if _path_title_points_to_other_book(bf, context):
-        return True
-    expected_book_id = expected_book_ids.get(bf.file_path) if expected_book_ids else None
-    if expected_book_id is not None and bf.book_id != expected_book_id:
         return True
     folder_key = _shared_book_folder_key(bf)
     if folder_key is not None:
@@ -880,6 +884,24 @@ async def _count_local_match_candidates(db: AsyncSession) -> int:
     return sum(1 for bf in all_book_files if _is_local_match_candidate(bf, context))
 
 
+def apply_local_isbn_to_book(book: Book, local_isbn: str | None, *, moved_from_other_book: bool) -> None:
+    """Copy a newly linked file's ISBN onto its book and re-open date reconciliation.
+
+    Clears the "_none" Google / Open Library markers and the publish-date check so
+    the next scan's Phase 5 looks the book up again with the new ISBN.
+    """
+    if not local_isbn:
+        return
+    if book.isbn and not moved_from_other_book:
+        return
+    book.isbn = local_isbn
+    if book.google_id == "_none":
+        book.google_id = None
+    if book.ol_edition_key == "_none":
+        book.ol_edition_key = None
+    book.publish_date_checked_at = None
+
+
 async def _release_previous_book(db: AsyncSession, previous_book_id: int, moved_file: BookFile) -> None:
     """After a file leaves a book, unown it (Hardcover) or delete it (local) if it has no files left."""
     previous_result = await db.execute(select(Book).where(Book.id == previous_book_id))
@@ -896,6 +918,9 @@ async def _release_previous_book(db: AsyncSession, previous_book_id: int, moved_
         return
     if previous_book.hardcover_id:
         previous_book.is_owned = False
+    elif moved_file.book is not None:
+        await db.flush()
+        await delete_book_moving_references(db, previous_book, moved_file.book.id)
     else:
         await db.delete(previous_book)
 
@@ -1297,16 +1322,11 @@ async def _repair_local_file_links(
             if folder_key:
                 sibling_book_ids_by_folder.setdefault(folder_key, set()).add(matched_book.id)
                 context.refresh_folder_preference(folder_key)
-            if bf.opf_isbn and (
-                not matched_book.isbn
-                or (previous_book_id and previous_book_id != matched_book.id)
-            ):
-                matched_book.isbn = bf.opf_isbn
-                if matched_book.google_id == "_none":
-                    matched_book.google_id = None
-                if matched_book.ol_edition_key == "_none":
-                    matched_book.ol_edition_key = None
-                matched_book.publish_date_checked_at = None
+            apply_local_isbn_to_book(
+                matched_book,
+                bf.opf_isbn,
+                moved_from_other_book=bool(previous_book_id and previous_book_id != matched_book.id),
+            )
             matched_count += 1
             if previous_book_id and previous_book_id != matched_book.id:
                 repaired_count += 1

@@ -55,7 +55,9 @@ from backend.app.utils.book_visibility import (
     get_hidden_categories,
     is_book_visible,
 )
+from backend.app.services.book_cleanup import delete_book_moving_references
 from backend.app.services.library_sync import (
+    apply_local_isbn_to_book,
     refresh_single_book,
     get_book_cover_options,
     set_book_cover_selection,
@@ -488,15 +490,23 @@ async def fix_book_match(
     remaining_source_files = len([book_file for book_file in source_book.files if book_file.id not in found_file_ids])
     for book_file in selected_files:
         book_file.book = target_book
+        # Remember the user's choice so later scans don't re-link the file.
+        book_file.manual_book_id = target_book.id
+        apply_local_isbn_to_book(target_book, book_file.opf_isbn, moved_from_other_book=True)
 
     target_book.is_owned = True
-    target_book.manual_visibility = "visible"
+    # Only override visibility when the target would otherwise stay hidden; a
+    # book that is already visible keeps following the normal category rules.
+    visibility_settings = await get_book_visibility_settings(db)
+    if not is_book_visible(target_book, visibility_settings):
+        target_book.manual_visibility = "visible"
 
     if remaining_source_files <= 0:
         if source_book.hardcover_id:
             source_book.is_owned = False
         else:
-            await db.delete(source_book)
+            await db.flush()
+            await delete_book_moving_references(db, source_book, target_book.id)
     else:
         source_book.is_owned = True
 

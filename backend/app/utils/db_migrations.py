@@ -194,6 +194,7 @@ def run_schema_migrations(conn: Connection) -> None:
     book_file_column_defs = {
         "opf_date": "VARCHAR",
         "opf_language": "VARCHAR",
+        "manual_book_id": "INTEGER",
     }
 
     for column_name, column_type in book_file_column_defs.items():

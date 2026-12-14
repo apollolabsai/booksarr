@@ -371,14 +371,16 @@ export default function BookCard({
         open={metadataInfoOpen}
         onClose={() => setMetadataInfoOpen(false)}
       />
-      <FixBookMatchDialog
-        sourceBookId={book.id}
-        sourceTitle={book.title}
-        sourceAuthorName={isFullBook(book) ? book.author_name : authorName}
-        localFiles={book.local_files}
-        open={fixMatchOpen}
-        onClose={() => setFixMatchOpen(false)}
-      />
+      {fixMatchOpen && (
+        <FixBookMatchDialog
+          sourceBookId={book.id}
+          sourceTitle={book.title}
+          sourceAuthorName={isFullBook(book) ? book.author_name : authorName}
+          localFiles={book.local_files}
+          open
+          onClose={() => setFixMatchOpen(false)}
+        />
+      )}
     </>
   );
 }
