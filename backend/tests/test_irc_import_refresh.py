@@ -78,7 +78,7 @@ async def test_expire_stale_download_jobs_uses_first_byte_timeout(db_session, mo
     )
     waiting_offer_job = IrcDownloadJob(
         status="waiting_dcc",
-        updated_at=now - timedelta(seconds=irc_worker.IRC_DCC_WAIT_TIMEOUT_SECONDS + 1),
+        updated_at=now - timedelta(seconds=irc_worker.IRC_DCC_OFFER_TIMEOUT_DEFAULT_SECONDS + 1),
     )
     db_session.add_all([stalled_zero_byte_job, active_transfer_job, waiting_offer_job])
     await db_session.commit()
@@ -98,7 +98,7 @@ async def test_expire_stale_download_jobs_uses_first_byte_timeout(db_session, mo
     assert waiting_offer_job.status == "failed"
     assert (
         waiting_offer_job.error_message
-        == "Timed out after 30 seconds waiting for the DCC book transfer"
+        == "Timed out after 120 seconds waiting for the DCC book transfer"
     )
 
 
@@ -812,3 +812,55 @@ async def test_repair_unowns_previous_hardcover_book_when_file_becomes_local_boo
     assert (matched_count, repaired_count, books_added) == (0, 1, 1)
     assert refreshed_file.book_id != wrong_book.id
     assert refreshed_wrong_book.is_owned is False
+
+
+def test_parse_dcc_offer_timeout_defaults_and_clamps():
+    assert irc_worker.parse_dcc_offer_timeout(None) == irc_worker.IRC_DCC_OFFER_TIMEOUT_DEFAULT_SECONDS
+    assert irc_worker.parse_dcc_offer_timeout("abc") == irc_worker.IRC_DCC_OFFER_TIMEOUT_DEFAULT_SECONDS
+    assert irc_worker.parse_dcc_offer_timeout("300") == 300
+    assert irc_worker.parse_dcc_offer_timeout(5) == irc_worker.IRC_DCC_OFFER_TIMEOUT_MIN_SECONDS
+    assert irc_worker.parse_dcc_offer_timeout("99999") == irc_worker.IRC_DCC_OFFER_TIMEOUT_MAX_SECONDS
+
+
+@pytest.mark.asyncio
+async def test_expire_stale_jobs_uses_configured_dcc_offer_timeout(db_session, monkeypatch):
+    from backend.app.models import IrcSearchJob
+
+    now = datetime.utcnow()
+    download_job = IrcDownloadJob(status="waiting_dcc", updated_at=now - timedelta(seconds=200))
+    search_job = IrcSearchJob(
+        query_text="q",
+        normalized_query="q",
+        status="waiting_dcc",
+        auto_download=False,
+        updated_at=now - timedelta(seconds=200),
+    )
+    db_session.add_all([download_job, search_job])
+    await db_session.commit()
+    monkeypatch.setattr(irc_worker, "async_session", StubSessionFactory(db_session))
+
+    await irc_worker._expire_stale_download_jobs(offer_timeout_seconds=300)
+    await irc_worker._expire_stale_search_jobs(offer_timeout_seconds=300)
+    assert download_job.status == "waiting_dcc"
+    assert search_job.status == "waiting_dcc"
+
+    await irc_worker._expire_stale_download_jobs(offer_timeout_seconds=180)
+    await irc_worker._expire_stale_search_jobs(offer_timeout_seconds=180)
+    assert download_job.status == "failed"
+    assert download_job.error_message == "Timed out after 180 seconds waiting for the DCC book transfer"
+    assert search_job.status == "failed"
+    assert search_job.error_message == "Timed out after 180 seconds waiting for the DCC result archive"
+
+
+@pytest.mark.asyncio
+async def test_irc_settings_round_trip_dcc_offer_timeout(db_session):
+    from backend.app.routers import irc as irc_router
+    from backend.app.schemas.irc import IrcSettingsUpdate
+
+    assert (await irc_router.get_irc_settings(db_session)).dcc_offer_timeout_seconds == 120
+
+    await irc_router.update_irc_settings(IrcSettingsUpdate(dcc_offer_timeout_seconds=600), db_session)
+    assert (await irc_router.get_irc_settings(db_session)).dcc_offer_timeout_seconds == 600
+
+    await irc_router.update_irc_settings(IrcSettingsUpdate(dcc_offer_timeout_seconds=5), db_session)
+    assert (await irc_router.get_irc_settings(db_session)).dcc_offer_timeout_seconds == 30

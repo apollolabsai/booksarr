@@ -41,6 +41,17 @@ const PIA_VPN_REGIONS = [
   "Singapore",
 ];
 
+// Mirrors IRC_DCC_OFFER_TIMEOUT_* in backend/app/services/irc_worker.py.
+const DCC_OFFER_TIMEOUT_DEFAULT = 120;
+const DCC_OFFER_TIMEOUT_MIN = 30;
+const DCC_OFFER_TIMEOUT_MAX = 1800;
+
+function clampDccOfferTimeout(value: string): number {
+  const seconds = Math.round(Number(value));
+  if (!Number.isFinite(seconds) || seconds <= 0) return DCC_OFFER_TIMEOUT_DEFAULT;
+  return Math.min(DCC_OFFER_TIMEOUT_MAX, Math.max(DCC_OFFER_TIMEOUT_MIN, seconds));
+}
+
 export default function IrcSettingsPage() {
   const { data: settings } = useIrcSettings();
   const { data: status } = useIrcStatus(true);
@@ -62,6 +73,7 @@ export default function IrcSettingsPage() {
   const [vpnUsername, setVpnUsername] = useState("");
   const [vpnPassword, setVpnPassword] = useState("");
   const [autoMove, setAutoMove] = useState(true);
+  const [dccOfferTimeout, setDccOfferTimeout] = useState(String(DCC_OFFER_TIMEOUT_DEFAULT));
   const [saved, setSaved] = useState(false);
 
   useEffect(() => {
@@ -80,6 +92,7 @@ export default function IrcSettingsPage() {
     setVpnUsername(settings.vpn_username);
     setVpnPassword("");
     setAutoMove(settings.auto_move_to_library);
+    setDccOfferTimeout(String(settings.dcc_offer_timeout_seconds));
   }, [settings]);
 
   const handleSave = async () => {
@@ -98,6 +111,7 @@ export default function IrcSettingsPage() {
       vpn_username: string;
       vpn_password?: string;
       auto_move_to_library: boolean;
+      dcc_offer_timeout_seconds: number;
     } = {
       enabled,
       server: server.trim(),
@@ -111,6 +125,7 @@ export default function IrcSettingsPage() {
       vpn_region: vpnRegion,
       vpn_username: vpnUsername.trim(),
       auto_move_to_library: autoMove,
+      dcc_offer_timeout_seconds: clampDccOfferTimeout(dccOfferTimeout),
     };
     if (channelPassword) {
       body.channel_password = channelPassword;
@@ -198,6 +213,22 @@ export default function IrcSettingsPage() {
           <div>
             <div className="text-xs text-slate-400 mb-1">Channel</div>
             <input value={channel} onChange={(e) => setChannel(e.target.value)} className="w-full rounded-lg border border-slate-600 bg-slate-700 px-3 py-2 text-sm text-slate-200" placeholder="#books" />
+          </div>
+          <div>
+            <div className="text-xs text-slate-400 mb-1">DCC Offer Timeout (seconds)</div>
+            <input
+              type="number"
+              min={DCC_OFFER_TIMEOUT_MIN}
+              max={DCC_OFFER_TIMEOUT_MAX}
+              step={10}
+              value={dccOfferTimeout}
+              onChange={(e) => setDccOfferTimeout(e.target.value)}
+              className="w-full rounded-lg border border-slate-600 bg-slate-700 px-3 py-2 text-sm text-slate-200"
+            />
+            <div className="mt-1 text-xs text-slate-500">
+              How long to wait for a bot to send a file after a search or download request.
+              Raise it if busy bots queue your requests. {DCC_OFFER_TIMEOUT_MIN}–{DCC_OFFER_TIMEOUT_MAX} seconds.
+            </div>
           </div>
           <div className="md:col-span-2">
             <div className="text-xs text-slate-400 mb-1">Channel Password</div>

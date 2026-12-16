@@ -480,6 +480,7 @@ export interface IrcSettings {
   vpn_username: string;
   vpn_password_set: boolean;
   auto_move_to_library: boolean;
+  dcc_offer_timeout_seconds: number;
   downloads_dir: string;
 }
 

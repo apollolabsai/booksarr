@@ -37,6 +37,7 @@ export function useUpdateIrcSettings() {
       vpn_username?: string;
       vpn_password?: string;
       auto_move_to_library?: boolean;
+      dcc_offer_timeout_seconds?: number;
     }) => fetchApi("/irc/settings", { method: "PUT", body: JSON.stringify(body) }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["ircSettings"] });

@@ -44,7 +44,14 @@ logger = logging.getLogger("booksarr.irc")
 IRC_MAX_TIMEOUT_SECONDS = 60
 IRC_CONNECT_TIMEOUT_SECONDS = 30
 IRC_DCC_CONNECT_TIMEOUT_SECONDS = 15
-IRC_DCC_WAIT_TIMEOUT_SECONDS = 30
+# How long to wait for a bot's DCC offer after sending a search or download
+# command. Busy bots queue requests, so this is user-configurable
+# (setting irc_dcc_offer_timeout_seconds); these bound what is accepted.
+IRC_DCC_OFFER_TIMEOUT_DEFAULT_SECONDS = 120
+IRC_DCC_OFFER_TIMEOUT_MIN_SECONDS = 30
+IRC_DCC_OFFER_TIMEOUT_MAX_SECONDS = 1800
+# Overall time allowed to receive a search-results archive once the offer arrives.
+IRC_DCC_ARCHIVE_TRANSFER_TIMEOUT_SECONDS = 30
 IRC_DCC_BOOK_FIRST_BYTE_TIMEOUT_SECONDS = 30
 IRC_DCC_BOOK_IDLE_TIMEOUT_SECONDS = 180
 IRC_DCC_CHUNK_TIMEOUT_SECONDS = 10
@@ -108,6 +115,13 @@ _IRC_FORMAT_RE = re.compile(r"[\x02\x0f\x16\x1d\x1f]")
 _IRC_NICK_PREFIX_CHARS = "~&@%+"
 _vpn_bind_ip: str | None = None
 _online_channel_nicks: dict[str, str] = {}
+# Current DCC offer timeout from settings; refreshed on every worker loop.
+_dcc_offer_timeout_seconds: int = IRC_DCC_OFFER_TIMEOUT_DEFAULT_SECONDS
+
+
+def _set_dcc_offer_timeout(seconds: int) -> None:
+    global _dcc_offer_timeout_seconds
+    _dcc_offer_timeout_seconds = seconds
 
 
 def get_runtime_status() -> IrcRuntimeState:
@@ -299,6 +313,7 @@ async def _worker_loop():
             if not _runtime.connected:
                 await _attempt_connection(settings)
             else:
+                _set_dcc_offer_timeout(settings["dcc_offer_timeout_seconds"])
                 await _expire_stale_search_jobs()
                 await _expire_stale_download_jobs()
                 await _process_bulk_batches()
@@ -1635,7 +1650,7 @@ async def _download_search_result_archive(job_id: int, offer: dict[str, Any]):
     reader: asyncio.StreamReader | None = None
     writer: asyncio.StreamWriter | None = None
     bytes_received = 0
-    deadline = asyncio.get_running_loop().time() + IRC_DCC_WAIT_TIMEOUT_SECONDS
+    deadline = asyncio.get_running_loop().time() + IRC_DCC_ARCHIVE_TRANSFER_TIMEOUT_SECONDS
 
     try:
         results_dir.mkdir(parents=True, exist_ok=True)
@@ -1664,7 +1679,7 @@ async def _download_search_result_archive(job_id: int, offer: dict[str, Any]):
                 timeout_remaining = max(0.1, deadline - asyncio.get_running_loop().time())
                 if timeout_remaining <= 0:
                     raise TimeoutError(
-                        f"DCC archive download timed out after {IRC_DCC_WAIT_TIMEOUT_SECONDS} seconds"
+                        f"DCC archive download timed out after {IRC_DCC_ARCHIVE_TRANSFER_TIMEOUT_SECONDS} seconds"
                     )
 
                 chunk = await asyncio.wait_for(
@@ -2142,7 +2157,8 @@ async def _close_connection(reason: str):
     _reset_online_nicks()
 
 
-async def _expire_stale_search_jobs():
+async def _expire_stale_search_jobs(offer_timeout_seconds: int | None = None):
+    offer_timeout_seconds = offer_timeout_seconds or _dcc_offer_timeout_seconds
     async with async_session() as db:
         result = await db.execute(
             select(IrcSearchJob).where(
@@ -2154,12 +2170,12 @@ async def _expire_stale_search_jobs():
         now = datetime.utcnow()
         for job in jobs:
             age_seconds = (now - job.updated_at).total_seconds()
-            if age_seconds <= IRC_DCC_WAIT_TIMEOUT_SECONDS:
+            if age_seconds <= offer_timeout_seconds:
                 continue
 
             job.status = "failed"
             job.error_message = (
-                f"Timed out after {IRC_DCC_WAIT_TIMEOUT_SECONDS} seconds waiting for the DCC result archive"
+                f"Timed out after {offer_timeout_seconds} seconds waiting for the DCC result archive"
             )
             job.updated_at = now
             job.completed_at = now
@@ -2173,7 +2189,8 @@ async def _expire_stale_search_jobs():
         await db.commit()
 
 
-async def _expire_stale_download_jobs():
+async def _expire_stale_download_jobs(offer_timeout_seconds: int | None = None):
+    offer_timeout_seconds = offer_timeout_seconds or _dcc_offer_timeout_seconds
     async with async_session() as db:
         result = await db.execute(
             select(IrcDownloadJob).where(
@@ -2192,7 +2209,7 @@ async def _expire_stale_download_jobs():
                 else
                 IRC_DCC_BOOK_IDLE_TIMEOUT_SECONDS
                 if job.status == "downloading"
-                else IRC_DCC_WAIT_TIMEOUT_SECONDS
+                else offer_timeout_seconds
             )
             if age_seconds <= timeout_seconds:
                 continue
@@ -2722,7 +2739,18 @@ async def _load_irc_settings() -> dict[str, object]:
         "vpn_username": settings.get("irc_vpn_username", ""),
         "vpn_password": settings.get("irc_vpn_password", ""),
         "auto_move_to_library": settings.get("irc_auto_move_to_library", "true").lower() == "true",
+        "dcc_offer_timeout_seconds": parse_dcc_offer_timeout(settings.get("irc_dcc_offer_timeout_seconds")),
     }
+
+
+def parse_dcc_offer_timeout(value: object) -> int:
+    """Read the DCC offer timeout setting, falling back to the default and
+    clamping to the supported range."""
+    try:
+        seconds = int(str(value).strip())
+    except (TypeError, ValueError):
+        return IRC_DCC_OFFER_TIMEOUT_DEFAULT_SECONDS
+    return max(IRC_DCC_OFFER_TIMEOUT_MIN_SECONDS, min(IRC_DCC_OFFER_TIMEOUT_MAX_SECONDS, seconds))
 
 
 async def _load_irc_enabled() -> bool:

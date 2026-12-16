@@ -26,6 +26,7 @@ class IrcSettingsResponse(BaseModel):
     vpn_username: str = ""
     vpn_password_set: bool = False
     auto_move_to_library: bool = True
+    dcc_offer_timeout_seconds: int = 120
     downloads_dir: str
 
 
@@ -44,6 +45,7 @@ class IrcSettingsUpdate(BaseModel):
     vpn_username: str | None = None
     vpn_password: str | None = None
     auto_move_to_library: bool | None = None
+    dcc_offer_timeout_seconds: int | None = None
 
 
 class IrcWorkerStatusResponse(BaseModel):
